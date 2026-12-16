@@ -371,9 +371,17 @@ $("btn-ip").addEventListener("click", async () => {
       result: `exit IP ${state.directIp}`,
       ok: true,
     });
-    const mix = await timed(async () =>
-      (await mixFetch(IP_ECHO_URL, { signal: AbortSignal.timeout(90_000) })).text(),
-    );
+    const mix = await timed(async () => {
+      let lastErr: unknown;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          return (await mixFetch(IP_ECHO_URL, { signal: AbortSignal.timeout(90_000) })).text();
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr;
+    });
     state.mixnetIp = mix.value.trim();
     logRoute({
       time: new Date().toLocaleTimeString(),
