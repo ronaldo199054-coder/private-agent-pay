@@ -99,7 +99,7 @@ generate the agent keyring, and simulate an agent payment request.
 | Nym mixnet tunnel + exit-IP proof | ✅ working, verified live |
 | BSC testnet RPC via mixnet (viem `fetchFn`) | ✅ working, verified live |
 | Routing report (route, latency, result per request) | ✅ working |
-| Spending policy engine + approval flow (fail-closed whitelist, reserve-before-signing, rolling 24h, approval threshold, per-recipient cap; `npm run test:policy`, 10 tests) | ✅ working |
+| Spending policy engine + approval flow (fail-closed whitelist, reserve-before-signing, rolling 24h, approval threshold, per-recipient cap; `npm run test:policy`, 17 tests) | ✅ working |
 | AnomaPay keyring / Pay Address generation (local SDK) | ✅ working |
 | AnomaPay shielded transfer execution | ⏳ blocked on Heliax backend credentials |
 
@@ -128,3 +128,47 @@ transfer. Configuration slots are ready in `.env.example`
    serves the API response over the mixnet.
 3. Passkey-derived agent keyring (SDK supports WebAuthn PRF) instead of
    in-tab demo identity.
+
+## Approval semantics (decision, stated)
+
+When a human approves, the approval is **consumed** inside the ledger lock
+against a freshly read ledger, bound to that reservation id, recipient and
+amount, with a 10-minute expiry. It is single-use: replay after spend and
+consume after expiry both fail.
+
+If the transfer then fails or stalls (e.g. missing Heliax credentials), the
+**budget reservation is released** so no money counts against the limits, but
+the **human approval does not come back**. A retry needs a fresh request and,
+at/above the threshold, a fresh approval. Consuming is the safe default: a
+failed transfer must never become a reusable approval.
+
+## Where the boundary belongs: ERC-4337 session keys (design, not built)
+
+The browser policy layer above is a suggestion against incognito windows,
+cleared storage, and an agent that simply does not use the page. The version
+that enforces is a session key whose caps are checked where signing happens.
+This console then becomes its UI. Exact shape:
+
+```solidity
+struct SpendPolicy {
+    address[] allowlist;          // empty = fail-closed unless allowAny
+    bool allowAnyRecipient;
+    uint256 perTxLimit;           // micro-USDT integers, no floats
+    uint256 rolling24hLimit;
+    uint256 perRecipient24hLimit;
+    uint256 approvalThreshold;    // at/above: owner co-sign required
+    uint256 autoApprove24hLimit;  // anti-splitting cap on sub-threshold total
+    uint48 validAfter;
+    uint48 validUntil;            // session expiry
+}
+struct SpendEntry { address recipient; uint256 amount; uint48 at; }
+```
+
+The spend check sits in the smart account's `validateUserOp` (or a session-key
+validator module): decode the call, require the target/amount to pass
+`SpendPolicy` against the on-chain `SpendEntry[]` rolling window, and only
+then return validation success. Entries are appended in the same validation
+step that authorizes, so concurrent UserOps cannot race the caps, and a
+reverted execution does not refund the approval. Amounts are integer
+micro-USDT end to end. The owner key can revoke the session key at any time;
+the agent key alone can never sign over the limit.
