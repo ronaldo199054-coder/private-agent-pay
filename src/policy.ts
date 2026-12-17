@@ -1,14 +1,37 @@
 // Agent spending policy: the guardrails an autonomous agent must pass before
 // any payment is even attempted. Pure logic, no network, unit-testable.
+//
+// Hardened after external peer review (2026-12-16). Five fixes:
+// 1. Fail-closed allowlist: an empty whitelist blocks every recipient unless
+//    the operator explicitly turns on allowAnyRecipient.
+// 2. Reserve-before-signing: check + reservation happen in one synchronous
+//    step (reservePayment), and reserved amounts count against every limit,
+//    so concurrent requests cannot race past a cap while one is signing or
+//    waiting for human approval. Reservations expire if never settled.
+// 3. Rolling 24h window instead of a calendar-day reset, so 23:59 + 00:01
+//    cannot spend double the daily limit in two minutes.
+// 4. Approval threshold: payments below the threshold auto-approve, at or
+//    above it a human decides. All-or-nothing approval gets switched off.
+// 5. Per-recipient cap (rolling 24h), so one bad/compromised recipient
+//    cannot eat the whole daily budget.
 
 export interface SpendingPolicy {
   /** Max amount for a single payment, in USDT. */
   perTxLimitUsdt: number;
-  /** Max total per calendar day, in USDT. */
+  /** Max total committed (settled + reserved) in any rolling 24h, in USDT. */
   dailyLimitUsdt: number;
-  /** If true, every payment needs explicit human approval in the UI. */
+  /** Max total committed to one recipient in any rolling 24h, in USDT. */
+  perRecipientDailyLimitUsdt: number;
+  /** If true, payments at/above approvalThresholdUsdt need human approval. */
   requireApproval: boolean;
-  /** Allowed recipient Pay Addresses. Empty list = allow any (not recommended). */
+  /** Payments below this auto-approve; at or above it a human decides. */
+  approvalThresholdUsdt: number;
+  /**
+   * Explicit operator opt-in to pay recipients that are not whitelisted.
+   * Default false: an empty whitelist blocks everyone (fail-closed).
+   */
+  allowAnyRecipient: boolean;
+  /** Allowed recipient Pay Addresses. */
   whitelist: string[];
 }
 
@@ -24,12 +47,60 @@ export type PolicyDecision =
   | { status: "needs-approval"; reason: string }
   | { status: "rejected"; reason: string };
 
+export interface LedgerEntry {
+  id: string;
+  recipientPayAddress: string;
+  amountUsdt: number;
+  /** Epoch ms when the amount was reserved/settled. */
+  at: number;
+  status: "reserved" | "settled";
+  /** Reserved entries stop counting after this (epoch ms). Settled: null. */
+  expiresAt: number | null;
+}
+
+export const WINDOW_MS = 24 * 60 * 60 * 1000;
+/** A reservation that is never settled or released frees its budget then. */
+export const RESERVATION_TTL_MS = 10 * 60 * 1000;
+
+function countsTowardLimits(entry: LedgerEntry, now: number): boolean {
+  if (now - entry.at >= WINDOW_MS) return false; // outside rolling 24h
+  if (entry.status === "reserved" && entry.expiresAt !== null && now >= entry.expiresAt) {
+    return false; // abandoned reservation
+  }
+  return true;
+}
+
+/** Settled + live-reserved total in the rolling 24h window. */
+export function committedLast24h(ledger: LedgerEntry[], now = Date.now()): number {
+  return ledger
+    .filter((e) => countsTowardLimits(e, now))
+    .reduce((sum, e) => sum + e.amountUsdt, 0);
+}
+
+export function committedToRecipientLast24h(
+  ledger: LedgerEntry[],
+  recipientPayAddress: string,
+  now = Date.now(),
+): number {
+  const recipient = recipientPayAddress.trim();
+  return ledger
+    .filter((e) => e.recipientPayAddress === recipient && countsTowardLimits(e, now))
+    .reduce((sum, e) => sum + e.amountUsdt, 0);
+}
+
+/** Drop entries that can never count again, to bound storage. */
+export function pruneLedger(ledger: LedgerEntry[], now = Date.now()): LedgerEntry[] {
+  return ledger.filter((e) => countsTowardLimits(e, now));
+}
+
 export function evaluatePolicy(
   policy: SpendingPolicy,
   request: PaymentRequest,
-  spentTodayUsdt: number,
+  ledger: LedgerEntry[],
+  now = Date.now(),
 ): PolicyDecision {
-  if (!request.recipientPayAddress.trim()) {
+  const recipient = request.recipientPayAddress.trim();
+  if (!recipient) {
     return { status: "rejected", reason: "Recipient Pay Address is empty." };
   }
   if (!(request.amountUsdt > 0)) {
@@ -41,71 +112,191 @@ export function evaluatePolicy(
       reason: `Amount ${request.amountUsdt} USDT exceeds the per-transaction limit of ${policy.perTxLimitUsdt} USDT.`,
     };
   }
-  if (spentTodayUsdt + request.amountUsdt > policy.dailyLimitUsdt) {
+  // Fail-closed: not whitelisted means blocked, empty list included, unless
+  // the operator explicitly opted into allow-any.
+  if (!policy.allowAnyRecipient && !policy.whitelist.includes(recipient)) {
     return {
       status: "rejected",
-      reason: `Daily limit would be exceeded: spent ${spentTodayUsdt} + ${request.amountUsdt} > ${policy.dailyLimitUsdt} USDT.`,
+      reason:
+        policy.whitelist.length === 0
+          ? "Whitelist is empty and allow-any is off, so every recipient is blocked (fail-closed). Add the recipient or explicitly enable allow-any."
+          : "Recipient is not on the whitelist.",
     };
   }
-  if (
-    policy.whitelist.length > 0 &&
-    !policy.whitelist.includes(request.recipientPayAddress.trim())
-  ) {
+  const committed = committedLast24h(ledger, now);
+  if (committed + request.amountUsdt > policy.dailyLimitUsdt) {
     return {
       status: "rejected",
-      reason: "Recipient is not on the whitelist.",
+      reason: `Rolling 24h limit would be exceeded: committed (settled + reserved) ${committed} + ${request.amountUsdt} > ${policy.dailyLimitUsdt} USDT.`,
     };
   }
-  if (policy.requireApproval) {
+  const toRecipient = committedToRecipientLast24h(ledger, recipient, now);
+  if (toRecipient + request.amountUsdt > policy.perRecipientDailyLimitUsdt) {
+    return {
+      status: "rejected",
+      reason: `Per-recipient 24h cap would be exceeded: already committed to this recipient ${toRecipient} + ${request.amountUsdt} > ${policy.perRecipientDailyLimitUsdt} USDT.`,
+    };
+  }
+  if (policy.requireApproval && request.amountUsdt >= policy.approvalThresholdUsdt) {
     return {
       status: "needs-approval",
-      reason: "Within limits, but policy requires human approval for every payment.",
+      reason: `At or above the ${policy.approvalThresholdUsdt} USDT approval threshold, so a human decides. Budget is already reserved while you decide.`,
     };
   }
-  return { status: "approved", reason: "Within all spending limits." };
+  return {
+    status: "approved",
+    reason:
+      policy.requireApproval
+        ? `Below the ${policy.approvalThresholdUsdt} USDT approval threshold and within all spending limits.`
+        : "Within all spending limits.",
+  };
 }
 
-const STORAGE_KEY = "agent-private-pay.policy.v1";
-const SPENT_KEY = "agent-private-pay.spent.v1";
+export interface ReservationResult {
+  decision: PolicyDecision;
+  /** Ledger with the reservation appended (unchanged when rejected). */
+  ledger: LedgerEntry[];
+  /** Reservation id to settle/release later; null when rejected. */
+  reservationId: string | null;
+}
+
+/**
+ * Atomic check-and-reserve: evaluate and, unless rejected, immediately record
+ * a reservation that counts against every limit. Callers must persist the
+ * returned ledger before any signing or approval wait, then settle on success
+ * or release on failure/denial. This is what makes the limits race-proof:
+ * a second request evaluated afterwards already sees the first one's amount.
+ */
+function defaultMakeId(now: number): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  return c && typeof c.randomUUID === "function"
+    ? c.randomUUID()
+    : `${now}-${Math.random().toString(36).slice(2)}`;
+}
+
+export function reservePayment(
+  policy: SpendingPolicy,
+  request: PaymentRequest,
+  ledger: LedgerEntry[],
+  now = Date.now(),
+  makeId: () => string = () => defaultMakeId(now),
+): ReservationResult {
+  const pruned = pruneLedger(ledger, now);
+  const decision = evaluatePolicy(policy, request, pruned, now);
+  if (decision.status === "rejected") {
+    return { decision, ledger: pruned, reservationId: null };
+  }
+  const entry: LedgerEntry = {
+    id: makeId(),
+    recipientPayAddress: request.recipientPayAddress.trim(),
+    amountUsdt: request.amountUsdt,
+    at: now,
+    status: "reserved",
+    expiresAt: now + RESERVATION_TTL_MS,
+  };
+  return { decision, ledger: [...pruned, entry], reservationId: entry.id };
+}
+
+export function settleReservation(
+  ledger: LedgerEntry[],
+  reservationId: string,
+): LedgerEntry[] {
+  return ledger.map((e) =>
+    e.id === reservationId ? { ...e, status: "settled" as const, expiresAt: null } : e,
+  );
+}
+
+export function releaseReservation(
+  ledger: LedgerEntry[],
+  reservationId: string,
+): LedgerEntry[] {
+  return ledger.filter((e) => e.id !== reservationId);
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (localStorage), with v1 migration
+// ---------------------------------------------------------------------------
+
+const POLICY_KEY = "agent-private-pay.policy.v2";
+const LEDGER_KEY = "agent-private-pay.ledger.v2";
+const LEGACY_POLICY_KEY = "agent-private-pay.policy.v1";
+const LEGACY_SPENT_KEY = "agent-private-pay.spent.v1";
 
 export const DEFAULT_POLICY: SpendingPolicy = {
   perTxLimitUsdt: 1,
   dailyLimitUsdt: 5,
+  perRecipientDailyLimitUsdt: 2,
   requireApproval: true,
+  approvalThresholdUsdt: 0.5,
+  allowAnyRecipient: false,
   whitelist: [],
 };
 
+interface LegacyPolicy {
+  perTxLimitUsdt?: number;
+  dailyLimitUsdt?: number;
+  requireApproval?: boolean;
+  whitelist?: string[];
+}
+
 export function loadPolicy(): SpendingPolicy {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_POLICY };
-    return { ...DEFAULT_POLICY, ...(JSON.parse(raw) as Partial<SpendingPolicy>) };
+    const raw = localStorage.getItem(POLICY_KEY);
+    if (raw) return { ...DEFAULT_POLICY, ...(JSON.parse(raw) as Partial<SpendingPolicy>) };
+    const legacyRaw = localStorage.getItem(LEGACY_POLICY_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as LegacyPolicy;
+      return {
+        ...DEFAULT_POLICY,
+        perTxLimitUsdt: legacy.perTxLimitUsdt ?? DEFAULT_POLICY.perTxLimitUsdt,
+        dailyLimitUsdt: legacy.dailyLimitUsdt ?? DEFAULT_POLICY.dailyLimitUsdt,
+        requireApproval: legacy.requireApproval ?? DEFAULT_POLICY.requireApproval,
+        whitelist: legacy.whitelist ?? [],
+        // v1 treated an empty whitelist as allow-any. The fail-closed fix
+        // deliberately does not carry that over: allow-any starts off and
+        // the operator must turn it on explicitly.
+        allowAnyRecipient: false,
+      };
+    }
+    return { ...DEFAULT_POLICY };
   } catch {
     return { ...DEFAULT_POLICY };
   }
 }
 
 export function savePolicy(policy: SpendingPolicy): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(policy));
+  localStorage.setItem(POLICY_KEY, JSON.stringify(policy));
 }
 
-function todayKey(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-export function loadSpentToday(): number {
+export function loadLedger(now = Date.now()): LedgerEntry[] {
   try {
-    const raw = localStorage.getItem(SPENT_KEY);
-    if (!raw) return 0;
-    const parsed = JSON.parse(raw) as { date: string; total: number };
-    return parsed.date === todayKey() ? parsed.total : 0;
+    const raw = localStorage.getItem(LEDGER_KEY);
+    if (raw) return pruneLedger(JSON.parse(raw) as LedgerEntry[], now);
+    // Migrate the v1 calendar-day total conservatively: it counts against the
+    // rolling window from now, attributed to no real recipient.
+    const legacyRaw = localStorage.getItem(LEGACY_SPENT_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as { date: string; total: number };
+      const today = new Date(now).toISOString().slice(0, 10);
+      if (legacy.date === today && legacy.total > 0) {
+        return [
+          {
+            id: "migrated-v1-spent",
+            recipientPayAddress: "(migrated v1 daily total)",
+            amountUsdt: legacy.total,
+            at: now,
+            status: "settled",
+            expiresAt: null,
+          },
+        ];
+      }
+    }
+    return [];
   } catch {
-    return 0;
+    return [];
   }
 }
 
-export function recordSpent(amountUsdt: number): number {
-  const total = loadSpentToday() + amountUsdt;
-  localStorage.setItem(SPENT_KEY, JSON.stringify({ date: todayKey(), total }));
-  return total;
+export function saveLedger(ledger: LedgerEntry[]): void {
+  localStorage.setItem(LEDGER_KEY, JSON.stringify(ledger));
 }

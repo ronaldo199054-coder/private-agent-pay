@@ -7,7 +7,8 @@
     "dev": "vite --port 5173",
     "build": "vite build",
     "preview": "vite preview --port 5173",
-    "verify:nym": "node scripts/verify-nym.mjs"
+    "verify:nym": "node scripts/verify-nym.mjs",
+    "test:policy": "node scripts/test-policy.mjs"
   },
   "dependencies": {
     "@anomaorg/anoma-app-sdk": "^2.0.1",

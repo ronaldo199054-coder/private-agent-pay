@@ -25,8 +25,12 @@ This console closes both leaks at once:
   sender/receiver link of each payment.
 - **Nym mixnet** hides the agent's IP address and request timing from RPC
   providers and API servers.
-- **Spending policy** (per-transaction limit, daily limit, recipient
-  whitelist, optional human approval) bounds what the agent may pay at all.
+- **Spending policy** bounds what the agent may pay at all: per-transaction
+  limit, rolling-24h limit, per-recipient 24h cap, a fail-closed recipient
+  whitelist (empty blocks everyone unless allow-any is explicitly on), and
+  human approval at or above a threshold (below it, payments auto-approve).
+  Budget is **reserved before signing** in the same step as the policy check,
+  so concurrent requests cannot race past a cap.
 
 ## How it works
 
@@ -34,9 +38,12 @@ This console closes both leaks at once:
    (authority / nullifier / encryption / discovery). Its Pay Address is what
    API providers get paid to. Keyring generation runs locally with
    `@anomaorg/anoma-app-sdk`.
-2. **Spending policy check.** Every payment request the agent makes is
-   evaluated against the policy first: amount limits, daily budget,
-   whitelist, approval mode. Rejected requests never reach signing.
+2. **Spending policy check + reservation.** Every payment request the agent
+   makes is evaluated against the policy and, unless rejected, its amount is
+   reserved against every cap in the same synchronous step — before signing
+   and before any human-approval wait. Reservations settle on success,
+   release on failure/denial, and expire after 10 minutes if abandoned.
+   Rejected requests never reach signing.
 3. **Private payment (AnomaPay).** Mint (shield) USDT from the agent's EVM
    wallet into a private resource via Permit2 + forwarder contract, transfer
    shielded → shielded to the provider's Pay Address, provider burns
@@ -92,7 +99,7 @@ generate the agent keyring, and simulate an agent payment request.
 | Nym mixnet tunnel + exit-IP proof | ✅ working, verified live |
 | BSC testnet RPC via mixnet (viem `fetchFn`) | ✅ working, verified live |
 | Routing report (route, latency, result per request) | ✅ working |
-| Spending policy engine + approval flow | ✅ working |
+| Spending policy engine + approval flow (fail-closed whitelist, reserve-before-signing, rolling 24h, approval threshold, per-recipient cap; `npm run test:policy`, 10 tests) | ✅ working |
 | AnomaPay keyring / Pay Address generation (local SDK) | ✅ working |
 | AnomaPay shielded transfer execution | ⏳ blocked on Heliax backend credentials |
 

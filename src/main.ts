@@ -13,11 +13,14 @@ import {
 } from "@anomaorg/anoma-app-sdk";
 import { BSC_TESTNET, IP_ECHO_URL, loadAnomaPayConfig } from "./config";
 import {
-  evaluatePolicy,
+  committedLast24h,
+  loadLedger,
   loadPolicy,
-  loadSpentToday,
-  recordSpent,
+  releaseReservation,
+  reservePayment,
+  saveLedger,
   savePolicy,
+  type LedgerEntry,
   type PaymentRequest,
   type SpendingPolicy,
 } from "./policy";
@@ -44,9 +47,9 @@ const state = {
   mixnetIp: null as string | null,
   log: [] as RouteLogEntry[],
   policy: loadPolicy(),
-  spentToday: loadSpentToday(),
+  ledger: loadLedger() as LedgerEntry[],
   payAddress: null as string | null,
-  pendingApproval: null as PaymentRequest | null,
+  pendingApproval: null as { request: PaymentRequest; reservationId: string } | null,
 };
 
 const anomaConfig = loadAnomaPayConfig();
@@ -173,12 +176,19 @@ app.innerHTML = `
         <h3>Policy</h3>
         <label>Per-transaction limit (USDT)
           <input id="policy-pertx" type="number" min="0" step="0.1" /></label>
-        <label>Daily limit (USDT)
+        <label>Rolling 24h limit (USDT, settled + reserved)
           <input id="policy-daily" type="number" min="0" step="0.5" /></label>
+        <label>Per-recipient rolling 24h cap (USDT)
+          <input id="policy-per-recipient" type="number" min="0" step="0.5" /></label>
         <label class="check">
           <input id="policy-approval" type="checkbox" />
-          Require human approval for every payment</label>
-        <label>Whitelisted recipient Pay Addresses (one per line, empty = allow any)
+          Require human approval at or above the threshold</label>
+        <label>Approval threshold (USDT, below this auto-approves)
+          <input id="policy-threshold" type="number" min="0" step="0.1" /></label>
+        <label class="check">
+          <input id="policy-allow-any" type="checkbox" />
+          Allow any recipient (off = empty whitelist blocks everyone, fail-closed)</label>
+        <label>Whitelisted recipient Pay Addresses (one per line)
           <textarea id="policy-whitelist" rows="3"></textarea></label>
         <button id="btn-policy-save">Save policy</button>
         <p class="hint" id="policy-spent"></p>
@@ -292,10 +302,18 @@ function renderLog(): void {
 function renderPolicy(): void {
   ($("policy-pertx") as HTMLInputElement).value = String(state.policy.perTxLimitUsdt);
   ($("policy-daily") as HTMLInputElement).value = String(state.policy.dailyLimitUsdt);
+  ($("policy-per-recipient") as HTMLInputElement).value = String(
+    state.policy.perRecipientDailyLimitUsdt,
+  );
   ($("policy-approval") as HTMLInputElement).checked = state.policy.requireApproval;
+  ($("policy-threshold") as HTMLInputElement).value = String(
+    state.policy.approvalThresholdUsdt,
+  );
+  ($("policy-allow-any") as HTMLInputElement).checked = state.policy.allowAnyRecipient;
   ($("policy-whitelist") as HTMLTextAreaElement).value = state.policy.whitelist.join("\n");
   $("policy-spent").textContent =
-    `Spent today (recorded locally): ${state.spentToday.toFixed(2)} / ${state.policy.dailyLimitUsdt} USDT`;
+    `Committed last 24h (settled + reserved, recorded locally): ` +
+    `${committedLast24h(state.ledger).toFixed(2)} / ${state.policy.dailyLimitUsdt} USDT`;
 }
 
 function renderAnoma(): void {
@@ -468,7 +486,11 @@ $("btn-policy-save").addEventListener("click", () => {
   const policy: SpendingPolicy = {
     perTxLimitUsdt: Number(($("policy-pertx") as HTMLInputElement).value) || 0,
     dailyLimitUsdt: Number(($("policy-daily") as HTMLInputElement).value) || 0,
+    perRecipientDailyLimitUsdt:
+      Number(($("policy-per-recipient") as HTMLInputElement).value) || 0,
     requireApproval: ($("policy-approval") as HTMLInputElement).checked,
+    approvalThresholdUsdt: Number(($("policy-threshold") as HTMLInputElement).value) || 0,
+    allowAnyRecipient: ($("policy-allow-any") as HTMLInputElement).checked,
     whitelist: ($("policy-whitelist") as HTMLTextAreaElement).value
       .split("\n")
       .map((s) => s.trim())
@@ -486,24 +508,30 @@ function showRequestResult(html: string, actions?: () => void): void {
   actions?.();
 }
 
-function executeApproved(request: PaymentRequest): void {
-  // Honest boundary: policy approval is real, but the shielded transfer cannot
-  // execute until Heliax backend credentials exist. We record the spend against
-  // the daily limit only when a transfer actually settles — which it cannot yet.
+function releaseAndPersist(reservationId: string): void {
+  state.ledger = releaseReservation(state.ledger, reservationId);
+  saveLedger(state.ledger);
+  renderPolicy();
+}
+
+function executeApproved(request: PaymentRequest, reservationId: string): void {
+  // Honest boundary: the budget was reserved before this point (that part is
+  // real), but the shielded transfer cannot execute until Heliax backend
+  // credentials exist. No money moves, so the reservation is released rather
+  // than settled — it must not count against the limits afterwards.
+  releaseAndPersist(reservationId);
   if (!anomaConfig.configured) {
     showRequestResult(
-      `<p class="warn-text"><strong>Approved by policy — but not executed.</strong>
+      `<p class="warn-text"><strong>Approved by policy, budget reserved — but not executed.</strong>
        The AnomaPay shielded transfer needs Heliax backend credentials, which are
-       still pending. Amount was <em>not</em> counted against the daily limit,
-       because no money moved. Recipient: <span class="mono">${request.recipientPayAddress.slice(0, 24)}…</span>,
+       still pending. The reservation was released, so the amount does <em>not</em>
+       count against the rolling 24h limit. Recipient: <span class="mono">${request.recipientPayAddress.slice(0, 24)}…</span>,
        ${request.amountUsdt} USDT for “${request.purpose}”.</p>`,
     );
     return;
   }
-  state.spentToday = recordSpent(request.amountUsdt);
-  renderPolicy();
   showRequestResult(
-    `<p class="ok-text">Backend configured — transfer execution wiring pending in this build.</p>`,
+    `<p class="ok-text">Backend configured — transfer execution wiring pending in this build. Reservation released; nothing was charged.</p>`,
   );
 }
 
@@ -519,13 +547,23 @@ $("btn-request").addEventListener("click", () => {
     );
     return;
   }
-  const decision = evaluatePolicy(state.policy, request, state.spentToday);
-  if (decision.status === "rejected") {
+  // Reserve-before-signing: check and reservation are one synchronous step,
+  // persisted immediately, so a second request (or a double-click) already
+  // sees this amount committed against every cap.
+  const { decision, ledger, reservationId } = reservePayment(
+    state.policy,
+    request,
+    state.ledger,
+  );
+  state.ledger = ledger;
+  saveLedger(state.ledger);
+  renderPolicy();
+  if (decision.status === "rejected" || reservationId === null) {
     showRequestResult(`<p class="bad-text"><strong>Rejected by policy:</strong> ${decision.reason}</p>`);
     return;
   }
   if (decision.status === "needs-approval") {
-    state.pendingApproval = request;
+    state.pendingApproval = { request, reservationId };
     showRequestResult(
       `<p class="warn-text"><strong>Needs your approval:</strong> ${decision.reason}<br/>
        ${request.amountUsdt} USDT → <span class="mono">${request.recipientPayAddress.slice(0, 24)}…</span>
@@ -538,17 +576,19 @@ $("btn-request").addEventListener("click", () => {
         $("btn-approve").addEventListener("click", () => {
           const pending = state.pendingApproval;
           state.pendingApproval = null;
-          if (pending) executeApproved(pending);
+          if (pending) executeApproved(pending.request, pending.reservationId);
         });
         $("btn-deny").addEventListener("click", () => {
+          const pending = state.pendingApproval;
           state.pendingApproval = null;
-          showRequestResult(`<p class="bad-text"><strong>Denied by human.</strong> No payment attempted.</p>`);
+          if (pending) releaseAndPersist(pending.reservationId);
+          showRequestResult(`<p class="bad-text"><strong>Denied by human.</strong> Reservation released, no payment attempted.</p>`);
         });
       },
     );
     return;
   }
-  executeApproved(request);
+  executeApproved(request, reservationId);
 });
 
 // ---------------------------------------------------------------------------

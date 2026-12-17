@@ -10,7 +10,7 @@ import {
   getPayAddressFromKeyring,
   isValidPayAddress,
 } from "@anomaorg/anoma-app-sdk";
-import { evaluatePolicy, DEFAULT_POLICY } from "../src/policy.ts";
+import { evaluatePolicy, reservePayment, DEFAULT_POLICY } from "../src/policy.ts";
 
 const RPC = "https://bsc-testnet-rpc.publicnode.com";
 const t0 = Date.now();
@@ -51,18 +51,36 @@ console.log(
   `[${stamp()}] AnomaPay Pay Address generated locally: ${payAddress.slice(0, 32)}… valid=${isValidPayAddress(payAddress)}`,
 );
 
-const policy = { ...DEFAULT_POLICY };
+const policy = { ...DEFAULT_POLICY, whitelist: [payAddress] };
 console.log(
-  `[${stamp()}] policy 0.5 USDT (approval on):`,
-  evaluatePolicy(policy, { recipientPayAddress: payAddress, amountUsdt: 0.5, purpose: "api" }, 0).status,
+  `[${stamp()}] policy 0.5 USDT (at approval threshold):`,
+  evaluatePolicy(policy, { recipientPayAddress: payAddress, amountUsdt: 0.5, purpose: "api" }, []).status,
+);
+console.log(
+  `[${stamp()}] policy 0.1 USDT (below threshold, auto-approve):`,
+  evaluatePolicy(policy, { recipientPayAddress: payAddress, amountUsdt: 0.1, purpose: "api" }, []).status,
 );
 console.log(
   `[${stamp()}] policy 2 USDT (over per-tx limit):`,
-  evaluatePolicy(policy, { recipientPayAddress: payAddress, amountUsdt: 2, purpose: "api" }, 0).status,
+  evaluatePolicy(policy, { recipientPayAddress: payAddress, amountUsdt: 2, purpose: "api" }, []).status,
+);
+const reserved = reservePayment(
+  { ...policy, requireApproval: false },
+  { recipientPayAddress: payAddress, amountUsdt: 1, purpose: "api" },
+  [],
 );
 console.log(
-  `[${stamp()}] policy 0.5 USDT, 4.8 already spent (over daily):`,
-  evaluatePolicy(policy, { recipientPayAddress: payAddress, amountUsdt: 0.5, purpose: "api" }, 4.8).status,
+  `[${stamp()}] reserve-before-signing 1 USDT, then same again (per-recipient cap 2, reserved counts):`,
+  reserved.decision.status,
+  evaluatePolicy(
+    { ...policy, requireApproval: false },
+    { recipientPayAddress: payAddress, amountUsdt: 1.5, purpose: "api" },
+    reserved.ledger,
+  ).status,
+);
+console.log(
+  `[${stamp()}] empty whitelist, allow-any off (fail-closed):`,
+  evaluatePolicy({ ...DEFAULT_POLICY }, { recipientPayAddress: payAddress, amountUsdt: 0.1, purpose: "api" }, []).status,
 );
 
 await disconnectMixTunnel();
