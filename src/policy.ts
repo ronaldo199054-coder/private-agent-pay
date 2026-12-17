@@ -58,13 +58,19 @@ export interface LedgerEntry {
   status: "reserved" | "settled";
   /** True when this entry was auto-approved below the threshold. */
   autoApproved?: boolean;
+  needsApproval?: boolean;
   /** Reserved entries stop counting after this (epoch ms). Settled: null. */
   expiresAt: number | null;
 }
 
+export const MICRO = 1_000_000;
+export const toMicro = (usdt: number) => Math.round(usdt * MICRO);
 export const WINDOW_MS = 24 * 60 * 60 * 1000;
 /** A reservation that is never settled or released frees its budget then. */
 export const RESERVATION_TTL_MS = 10 * 60 * 1000;
+
+/** Comparison key: trimmed + lowercased, so case variants are one recipient for caps and allowlist. Conservative: never merges distinct spenders into more budget. */
+export function recipientKey(a: string): string { return a.trim().toLowerCase(); }
 
 function countsTowardLimits(entry: LedgerEntry, now: number): boolean {
   if (now - entry.at >= WINDOW_MS) return false; // outside rolling 24h
@@ -78,7 +84,7 @@ function countsTowardLimits(entry: LedgerEntry, now: number): boolean {
 export function committedLast24h(ledger: LedgerEntry[], now = Date.now()): number {
   return ledger
     .filter((e) => countsTowardLimits(e, now))
-    .reduce((sum, e) => sum + e.amountUsdt, 0);
+    .reduce((sum, e) => sum + toMicro(e.amountUsdt), 0) / MICRO;
 }
 
 export function committedToRecipientLast24h(
@@ -86,10 +92,10 @@ export function committedToRecipientLast24h(
   recipientPayAddress: string,
   now = Date.now(),
 ): number {
-  const recipient = recipientPayAddress.trim();
+  const recipient = recipientKey(recipientPayAddress);
   return ledger
-    .filter((e) => e.recipientPayAddress === recipient && countsTowardLimits(e, now))
-    .reduce((sum, e) => sum + e.amountUsdt, 0);
+    .filter((e) => recipientKey(e.recipientPayAddress) === recipient && countsTowardLimits(e, now))
+    .reduce((sum, e) => sum + toMicro(e.amountUsdt), 0) / MICRO;
 }
 
 /** Drop entries that can never count again, to bound storage. */
@@ -113,7 +119,7 @@ export function evaluatePolicy(
   if (Math.abs(request.amountUsdt * 1e6 - Math.round(request.amountUsdt * 1e6)) > 1e-6) {
     return { status: "rejected", reason: "Amount has more than 6 decimal places; USDT supports 6." };
   }
-  if (request.amountUsdt > policy.perTxLimitUsdt) {
+  if (toMicro(request.amountUsdt) > toMicro(policy.perTxLimitUsdt)) {
     return {
       status: "rejected",
       reason: `Amount ${request.amountUsdt} USDT exceeds the per-transaction limit of ${policy.perTxLimitUsdt} USDT.`,
@@ -121,7 +127,7 @@ export function evaluatePolicy(
   }
   // Fail-closed: not whitelisted means blocked, empty list included, unless
   // the operator explicitly opted into allow-any.
-  if (!policy.allowAnyRecipient && !policy.whitelist.includes(recipient)) {
+  if (!policy.allowAnyRecipient && !policy.whitelist.some((w) => recipientKey(w) === recipientKey(recipient))) {
     return {
       status: "rejected",
       reason:
@@ -131,21 +137,25 @@ export function evaluatePolicy(
     };
   }
   const committed = committedLast24h(ledger, now);
-  if (committed + request.amountUsdt > policy.dailyLimitUsdt) {
+  if (toMicro(committed) + toMicro(request.amountUsdt) > toMicro(policy.dailyLimitUsdt)) {
     return {
       status: "rejected",
       reason: `Rolling 24h limit would be exceeded: committed (settled + reserved) ${committed} + ${request.amountUsdt} > ${policy.dailyLimitUsdt} USDT.`,
     };
   }
   const toRecipient = committedToRecipientLast24h(ledger, recipient, now);
-  if (toRecipient + request.amountUsdt > policy.perRecipientDailyLimitUsdt) {
+  if (toMicro(toRecipient) + toMicro(request.amountUsdt) > toMicro(policy.perRecipientDailyLimitUsdt)) {
     return {
       status: "rejected",
       reason: `Per-recipient 24h cap would be exceeded: already committed to this recipient ${toRecipient} + ${request.amountUsdt} > ${policy.perRecipientDailyLimitUsdt} USDT.`,
     };
   }
-  const autoCommitted = ledger.filter(e=>e.autoApproved && countsTowardLimits(e, now)).reduce((sum,e)=>sum+e.amountUsdt,0);
-  if (policy.requireApproval && request.amountUsdt < policy.approvalThresholdUsdt && autoCommitted + request.amountUsdt > policy.autoApproveDailyLimitUsdt) {
+  const pendingCount = ledger.filter(e=>e.needsApproval && e.status==="reserved" && countsTowardLimits(e, now)).length;
+  if (policy.requireApproval && request.amountUsdt >= policy.approvalThresholdUsdt && pendingCount >= 3) {
+    return { status: "rejected", reason: "Too many pending approvals (max 3). Decide or let them expire before queueing more, so pending reservations cannot starve the daily budget." };
+  }
+  const autoCommitted = ledger.filter(e=>e.autoApproved && countsTowardLimits(e, now)).reduce((sum,e)=>sum+toMicro(e.amountUsdt),0)/MICRO;
+  if (policy.requireApproval && request.amountUsdt < policy.approvalThresholdUsdt && toMicro(autoCommitted) + toMicro(request.amountUsdt) > toMicro(policy.autoApproveDailyLimitUsdt)) {
     return { status: "needs-approval", reason: `Sub-threshold auto-approvals already total ${autoCommitted} USDT in 24h; splitting payments does not bypass approval, so a human decides. Budget is reserved while you decide.` };
   }
   if (policy.requireApproval && request.amountUsdt >= policy.approvalThresholdUsdt) {
@@ -204,6 +214,7 @@ export function reservePayment(
     at: now,
     status: "reserved",
     autoApproved: decision.status === "approved",
+    needsApproval: decision.status === "needs-approval",
     expiresAt: now + RESERVATION_TTL_MS,
   };
   return { decision, ledger: [...pruned, entry], reservationId: entry.id };
@@ -312,4 +323,11 @@ export function loadLedger(now = Date.now()): LedgerEntry[] {
 
 export function saveLedger(ledger: LedgerEntry[]): void {
   localStorage.setItem(LEDGER_KEY, JSON.stringify(ledger));
+}
+
+/** Single-use approval consumption: only a live reserved entry can be consumed, exactly once. Replay/expired/unknown returns null. Call inside the ledger lock with a freshly read ledger. */
+export function consumeReservation(ledger: LedgerEntry[], reservationId: string, now = Date.now()): LedgerEntry[] | null {
+  const e = ledger.find(x => x.id === reservationId);
+  if (!e || e.status !== "reserved" || (e.expiresAt !== null && now >= e.expiresAt)) return null;
+  return ledger.map(x => x.id === reservationId ? { ...x, status: "settled" as const, expiresAt: null } : x);
 }

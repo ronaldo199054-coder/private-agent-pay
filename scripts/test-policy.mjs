@@ -7,6 +7,7 @@ import {
   DEFAULT_POLICY,
   WINDOW_MS,
   committedLast24h,
+  consumeReservation,
   evaluatePolicy,
   releaseReservation,
   reservePayment,
@@ -176,5 +177,33 @@ check("release only removes its own reservation, loop cannot refill settled", ()
   let l = settled;
   for (let i=0;i<5;i++) l = releaseReservation(l, "nonexistent-"+i);
   assert.equal(committedLast24h(l, NOW), 1);
+});
+
+check("address case variants share per-recipient cap and allowlist", () => {
+  const p = { ...DEFAULT_POLICY, whitelist: ["0xAbC"], perRecipientDailyLimitUsdt: 0.6, perTxLimitUsdt: 5 };
+  const r1 = reservePayment(p, req(" 0xabc ", 0.5), [], NOW, ids);
+  assert.equal(r1.decision.status, "needs-approval");
+  assert.equal(reservePayment(p, req("0xABC", 0.5), r1.ledger, NOW, ids).decision.status, "rejected");
+});
+
+check("float sums exact in micro: 0.1+0.2 hits 0.3 cap cleanly", () => {
+  const p = { ...DEFAULT_POLICY, whitelist: [ALICE], dailyLimitUsdt: 0.3, perRecipientDailyLimitUsdt: 5, perTxLimitUsdt: 5, requireApproval: false };
+  let l=[]; for (const a of [0.1,0.2]){ const r=reservePayment(p, req(ALICE,a), l, NOW, ids); assert.equal(r.decision.status,"approved"); l=settleReservation(r.ledger, r.reservationId); }
+  assert.equal(committedLast24h(l, NOW), 0.3);
+  assert.equal(evaluatePolicy(p, req(ALICE,0.000001), l, NOW).status, "rejected");
+});
+check("approval single-use: replay and expired consume fail", () => {
+  const p = { ...DEFAULT_POLICY, whitelist: [ALICE] };
+  const r = reservePayment(p, req(ALICE,0.5), [], NOW, ids);
+  const once = consumeReservation(r.ledger, r.reservationId, NOW);
+  assert.ok(once);
+  assert.equal(consumeReservation(once, r.reservationId, NOW), null);
+  assert.equal(consumeReservation(r.ledger, r.reservationId, NOW + 11*60*1000), null);
+});
+check("pending approvals capped at 3, cannot queue fifty", () => {
+  const p = { ...DEFAULT_POLICY, allowAnyRecipient: true, dailyLimitUsdt: 100, perRecipientDailyLimitUsdt: 100, perTxLimitUsdt: 5 };
+  let l=[]; const st=[];
+  for(let i=0;i<5;i++){ const r=reservePayment(p, req("pay-"+i,0.5), l, NOW, ids); st.push(r.decision.status); l=r.ledger; }
+  assert.deepEqual(st, ["needs-approval","needs-approval","needs-approval","rejected","rejected"]);
 });
 console.log(`\n${passed} policy tests passed`);

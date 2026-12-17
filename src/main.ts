@@ -17,6 +17,7 @@ import {
   loadLedger,
   loadPolicy,
   releaseReservation,
+  consumeReservation,
   reservePayment,
   saveLedger,
   savePolicy,
@@ -579,10 +580,19 @@ $("btn-request").addEventListener("click", async () => {
          <button id="btn-deny">Deny</button>
        </div>`,
       () => {
-        $("btn-approve").addEventListener("click", () => {
+        $("btn-approve").addEventListener("click", async () => {
           const pending = state.pendingApproval;
           state.pendingApproval = null;
-          if (pending) executeApproved(pending.request, pending.reservationId);
+          if (!pending) return;
+          const consume = () => {
+            const fresh = loadLedger();
+            const consumed = consumeReservation(fresh, pending.reservationId);
+            if (consumed) { state.ledger = consumed; saveLedger(state.ledger); }
+            return consumed;
+          };
+          const consumed = navigator.locks ? await navigator.locks.request("agent-private-pay-ledger", consume) : consume();
+          if (!consumed) { showRequestResult(`<p class="bad-text"><strong>Approval expired or already used.</strong> Nothing was executed.</p>`); renderPolicy(); return; }
+          executeApproved(pending.request, pending.reservationId);
         });
         $("btn-deny").addEventListener("click", () => {
           const pending = state.pendingApproval;
