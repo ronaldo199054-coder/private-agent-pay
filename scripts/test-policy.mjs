@@ -155,4 +155,26 @@ check("one recipient cannot eat the whole daily budget", () => {
   assert.equal(evaluatePolicy(p, req(BOB, 0.5), ledger, NOW).status, "approved");
 });
 
+
+check("bad amounts rejected: -2, NaN, empty(0), 1e3 over limit, 7 decimals", () => {
+  const p = { ...DEFAULT_POLICY, whitelist: [ALICE] };
+  for (const a of [-2, NaN, 0, Infinity, 0.1234567]) assert.equal(evaluatePolicy(p, req(ALICE, a), [], NOW).status, "rejected", String(a));
+  assert.equal(evaluatePolicy(p, req(ALICE, 1e3), [], NOW).status, "rejected");
+  assert.equal(evaluatePolicy(p, req(ALICE, 0.123456), [], NOW).status, "approved");
+});
+check("splitting ten 0.49 across fresh recipients trips approval after auto cap", () => {
+  const p = { ...DEFAULT_POLICY, allowAnyRecipient: true };
+  let ledger = []; let statuses = [];
+  for (let i=0;i<10;i++){ const r=reservePayment(p, req("pay-"+i, 0.49), ledger, NOW, ids); statuses.push(r.decision.status); ledger=r.ledger; if(r.reservationId) ledger=settleReservation(ledger, r.reservationId); }
+  assert.deepEqual(statuses.slice(0,4), ["approved","approved","approved","approved"]);
+  assert.equal(statuses[4], "needs-approval");
+});
+check("release only removes its own reservation, loop cannot refill settled", () => {
+  const p = { ...DEFAULT_POLICY, whitelist: [ALICE], requireApproval: false };
+  const r = reservePayment(p, req(ALICE, 1), [], NOW, ids);
+  const settled = settleReservation(r.ledger, r.reservationId);
+  let l = settled;
+  for (let i=0;i<5;i++) l = releaseReservation(l, "nonexistent-"+i);
+  assert.equal(committedLast24h(l, NOW), 1);
+});
 console.log(`\n${passed} policy tests passed`);

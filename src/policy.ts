@@ -26,6 +26,8 @@ export interface SpendingPolicy {
   requireApproval: boolean;
   /** Payments below this auto-approve; at or above it a human decides. */
   approvalThresholdUsdt: number;
+  /** Max total auto-approved (sub-threshold) in rolling 24h before a human must approve. Anti-splitting. */
+  autoApproveDailyLimitUsdt: number;
   /**
    * Explicit operator opt-in to pay recipients that are not whitelisted.
    * Default false: an empty whitelist blocks everyone (fail-closed).
@@ -54,6 +56,8 @@ export interface LedgerEntry {
   /** Epoch ms when the amount was reserved/settled. */
   at: number;
   status: "reserved" | "settled";
+  /** True when this entry was auto-approved below the threshold. */
+  autoApproved?: boolean;
   /** Reserved entries stop counting after this (epoch ms). Settled: null. */
   expiresAt: number | null;
 }
@@ -103,8 +107,11 @@ export function evaluatePolicy(
   if (!recipient) {
     return { status: "rejected", reason: "Recipient Pay Address is empty." };
   }
-  if (!(request.amountUsdt > 0)) {
-    return { status: "rejected", reason: "Amount must be greater than 0." };
+  if (!Number.isFinite(request.amountUsdt) || request.amountUsdt <= 0) {
+    return { status: "rejected", reason: "Amount must be a finite number greater than 0." };
+  }
+  if (Math.abs(request.amountUsdt * 1e6 - Math.round(request.amountUsdt * 1e6)) > 1e-6) {
+    return { status: "rejected", reason: "Amount has more than 6 decimal places; USDT supports 6." };
   }
   if (request.amountUsdt > policy.perTxLimitUsdt) {
     return {
@@ -136,6 +143,10 @@ export function evaluatePolicy(
       status: "rejected",
       reason: `Per-recipient 24h cap would be exceeded: already committed to this recipient ${toRecipient} + ${request.amountUsdt} > ${policy.perRecipientDailyLimitUsdt} USDT.`,
     };
+  }
+  const autoCommitted = ledger.filter(e=>e.autoApproved && countsTowardLimits(e, now)).reduce((sum,e)=>sum+e.amountUsdt,0);
+  if (policy.requireApproval && request.amountUsdt < policy.approvalThresholdUsdt && autoCommitted + request.amountUsdt > policy.autoApproveDailyLimitUsdt) {
+    return { status: "needs-approval", reason: `Sub-threshold auto-approvals already total ${autoCommitted} USDT in 24h; splitting payments does not bypass approval, so a human decides. Budget is reserved while you decide.` };
   }
   if (policy.requireApproval && request.amountUsdt >= policy.approvalThresholdUsdt) {
     return {
@@ -192,6 +203,7 @@ export function reservePayment(
     amountUsdt: request.amountUsdt,
     at: now,
     status: "reserved",
+    autoApproved: decision.status === "approved",
     expiresAt: now + RESERVATION_TTL_MS,
   };
   return { decision, ledger: [...pruned, entry], reservationId: entry.id };
@@ -228,6 +240,7 @@ export const DEFAULT_POLICY: SpendingPolicy = {
   perRecipientDailyLimitUsdt: 2,
   requireApproval: true,
   approvalThresholdUsdt: 0.5,
+  autoApproveDailyLimitUsdt: 2,
   allowAnyRecipient: false,
   whitelist: [],
 };

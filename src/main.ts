@@ -490,6 +490,7 @@ $("btn-policy-save").addEventListener("click", () => {
       Number(($("policy-per-recipient") as HTMLInputElement).value) || 0,
     requireApproval: ($("policy-approval") as HTMLInputElement).checked,
     approvalThresholdUsdt: Number(($("policy-threshold") as HTMLInputElement).value) || 0,
+    autoApproveDailyLimitUsdt: state.policy.autoApproveDailyLimitUsdt ?? 2,
     allowAnyRecipient: ($("policy-allow-any") as HTMLInputElement).checked,
     whitelist: ($("policy-whitelist") as HTMLTextAreaElement).value
       .split("\n")
@@ -535,10 +536,10 @@ function executeApproved(request: PaymentRequest, reservationId: string): void {
   );
 }
 
-$("btn-request").addEventListener("click", () => {
+$("btn-request").addEventListener("click", async () => {
   const request: PaymentRequest = {
     recipientPayAddress: ($("req-recipient") as HTMLInputElement).value.trim(),
-    amountUsdt: Number(($("req-amount") as HTMLInputElement).value) || 0,
+    amountUsdt: Number(($("req-amount") as HTMLInputElement).value),
     purpose: ($("req-purpose") as HTMLInputElement).value.trim(),
   };
   if (request.recipientPayAddress && !isValidPayAddress(request.recipientPayAddress)) {
@@ -550,13 +551,18 @@ $("btn-request").addEventListener("click", () => {
   // Reserve-before-signing: check and reservation are one synchronous step,
   // persisted immediately, so a second request (or a double-click) already
   // sees this amount committed against every cap.
-  const { decision, ledger, reservationId } = reservePayment(
-    state.policy,
-    request,
-    state.ledger,
-  );
-  state.ledger = ledger;
-  saveLedger(state.ledger);
+  // Cross-tab lock: re-read the ledger inside an exclusive Web Lock so two
+  // tabs cannot both read 0 and reserve against the same budget.
+  const runReserve = () => {
+    const fresh = loadLedger();
+    const r = reservePayment(state.policy, request, fresh);
+    state.ledger = r.ledger;
+    saveLedger(state.ledger);
+    return r;
+  };
+  const { decision, reservationId } = navigator.locks
+    ? await navigator.locks.request("agent-private-pay-ledger", runReserve)
+    : runReserve();
   renderPolicy();
   if (decision.status === "rejected" || reservationId === null) {
     showRequestResult(`<p class="bad-text"><strong>Rejected by policy:</strong> ${decision.reason}</p>`);
